@@ -1,22 +1,85 @@
 from __future__ import annotations
 """
-Flask journal database backend with CRUD endpoints and CLI commands.
-Supports entries with tags, media attachments, and flags (draft, pinned, starred).
+Secure, event-sourced journaling backend (single file):
+
+- Encryption at rest: AES-GCM (AES256) for snapshots and event payloads
+- Event sourcing: append-only entry_events with hash chaining
+- Blinded tags: HMAC(tag, TAG_INDEX_KEY) for zero-knowledge tag filters
+- Snapshot materialization for fast reads; blinded tag index
+- SQLite hardening + simple REST + CLI
+
+Env:
+  JOURNAL_DB_PATH=/path/to/journal.db  (default: journal.db)
+  APP_DEK_HEX=<64 hex chars>           (AES-GCM key: 32 bytes)
+  TAG_INDEX_KEY_HEX=<64 hex chars>     (HMAC key: 32 bytes)
 """
 
 import os
+import json
+import hmac
+import hashlib
+import binascii
 from datetime import datetime
-from typing import List, Optional
+from typing import Any, Dict, List, Optional, Tuple
+
 from flask import Flask, jsonify, request, abort
 from flask_sqlalchemy import SQLAlchemy
-from sqlalchemy import Table, Column, Integer, ForeignKey, CheckConstraint, UniqueConstraint
-from sqlalchemy.orm import relationship, Mapped, mapped_column
+from sqlalchemy import (
+    Column, Integer, String, DateTime, LargeBinary, UniqueConstraint, select, func, event
+)
+from sqlalchemy.orm import Mapped, mapped_column
+from sqlalchemy.types import TypeDecorator
+from sqlalchemy.engine import Engine  # important: to avoid app-context error
 import click
 
-# -------------------------------------------------------------------
-# CONFIGURATION
-# -------------------------------------------------------------------
+# =========================
+# Config & crypto helpers
+# =========================
+
 DB_PATH = os.environ.get("JOURNAL_DB_PATH", "journal.db")
+
+def _require_hex_env(name: str, length_bytes: int) -> bytes:
+    v = os.environ.get(name)
+    if not v:
+        raise RuntimeError(
+            f"{name} is required. Set a {length_bytes}-byte hex value.\n"
+            f"Example generator:\n"
+            f"  export {name}=$(python3 -c 'import os,binascii;print(binascii.hexlify(os.urandom({length_bytes})).decode())')"
+        )
+    try:
+        b = binascii.unhexlify(v)
+    except binascii.Error:
+        raise RuntimeError(f"{name} must be valid hex")
+    if len(b) != length_bytes:
+        raise RuntimeError(f"{name} must be {length_bytes} bytes (got {len(b)})")
+    return b
+
+APP_DEK = _require_hex_env("APP_DEK_HEX", 32)              # AES-GCM key (32 bytes)
+TAG_INDEX_KEY = _require_hex_env("TAG_INDEX_KEY_HEX", 32)  # HMAC key (32 bytes)
+
+# AES-GCM
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+def aesgcm_encrypt(key: bytes, plaintext: bytes, aad: Optional[bytes] = None) -> bytes:
+    nonce = os.urandom(12)
+    ct = AESGCM(key).encrypt(nonce, plaintext, aad)
+    return nonce + ct  # store nonce||ciphertext
+
+def aesgcm_decrypt(key: bytes, data: bytes, aad: Optional[bytes] = None) -> bytes:
+    nonce, ct = data[:12], data[12:]
+    return AESGCM(key).decrypt(nonce, ct, aad)
+
+def blind_tag(name: str) -> str:
+    """Deterministic, case-folded HMAC for tag indexing without exposing plaintext."""
+    msg = name.strip().lower().encode("utf-8")
+    return hmac.new(TAG_INDEX_KEY, msg, hashlib.sha256).hexdigest()
+
+def sha256_hex(b: bytes) -> str:
+    return hashlib.sha256(b).hexdigest()
+
+# =========================
+# Flask / SQLAlchemy
+# =========================
 
 def create_app() -> Flask:
     app = Flask(__name__)
@@ -27,175 +90,358 @@ def create_app() -> Flask:
 app = create_app()
 db = SQLAlchemy(app)
 
-# -------------------------------------------------------------------
-# MODELS
-# -------------------------------------------------------------------
+# SQLite hardening PRAGMAs: attach to Engine (no app context needed)
+@event.listens_for(Engine, "connect")
+def set_sqlite_pragma(dbapi_conn, conn_record):
+    # Only for sqlite connections
+    if "sqlite3" not in getattr(dbapi_conn, "__class__", type("x", (), {})).__module__:
+        return
+    cursor = dbapi_conn.cursor()
+    try:
+        cursor.execute("PRAGMA journal_mode=WAL;")
+        cursor.execute("PRAGMA synchronous=FULL;")
+        cursor.execute("PRAGMA foreign_keys=ON;")
+        cursor.execute("PRAGMA secure_delete=ON;")
+    finally:
+        cursor.close()
 
-entry_tags = Table(
-    "entry_tags",
-    db.metadata,
-    Column("entry_id", Integer, ForeignKey("entries.id", ondelete="CASCADE"), primary_key=True),
-    Column("tag_id", Integer, ForeignKey("tags.id", ondelete="CASCADE"), primary_key=True),
-    UniqueConstraint("entry_id", "tag_id", name="uq_entry_tag"),
-)
+# =========================
+# Encrypted JSON column
+# =========================
 
-class Entry(db.Model):
-    __tablename__ = "entries"
+class EncryptedJSON(TypeDecorator):
+    """
+    Stores JSON as AES-GCM ciphertext: bytes( nonce(12) || ciphertext+tag ).
+    """
+    impl = LargeBinary
+    cache_ok = True
 
-    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
-    title: Mapped[str] = mapped_column(db.String(200), default="", nullable=False)
-    content: Mapped[str] = mapped_column(db.Text, default="", nullable=False)
-    media_type: Mapped[str] = mapped_column(db.String(32), default="text", nullable=False)
-    is_draft: Mapped[bool] = mapped_column(db.Boolean, default=False, nullable=False)
-    is_pinned: Mapped[bool] = mapped_column(db.Boolean, default=False, nullable=False)
-    is_starred: Mapped[bool] = mapped_column(db.Boolean, default=False, nullable=False)
-    created_at: Mapped[datetime] = mapped_column(db.DateTime, default=datetime.utcnow, nullable=False)
-    updated_at: Mapped[datetime] = mapped_column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False)
+    def process_bind_param(self, value: Any, dialect):
+        if value is None:
+            return None
+        pt = json.dumps(value, separators=(",", ":")).encode("utf-8")
+        return aesgcm_encrypt(APP_DEK, pt)
 
-    tags: Mapped[List["Tag"]] = relationship(
-        "Tag", secondary=entry_tags, back_populates="entries", lazy="joined"
-    )
-    attachments: Mapped[List["MediaAttachment"]] = relationship(
-        "MediaAttachment", back_populates="entry", cascade="all, delete-orphan", lazy="joined"
-    )
+    def process_result_value(self, value, dialect):
+        if value is None:
+            return None
+        pt = aesgcm_decrypt(APP_DEK, value)
+        return json.loads(pt.decode("utf-8"))
 
-    __table_args__ = (
-        CheckConstraint(
-            "media_type IN ('text','voice','annotated_link','image','video','other')",
-            name="ck_entries_media_type",
-        ),
-    )
+# =========================
+# Models: events, snapshots, tag index
+# =========================
 
-class Tag(db.Model):
-    __tablename__ = "tags"
-    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
-    name: Mapped[str] = mapped_column(db.String(64), unique=True, nullable=False, index=True)
-    entries: Mapped[List[Entry]] = relationship(
-        "Entry", secondary=entry_tags, back_populates="tags"
-    )
+class EntryEvent(db.Model):
+    __tablename__ = "entry_events"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    entry_id: Mapped[int] = mapped_column(Integer, index=True, nullable=False)
+    kind: Mapped[str] = mapped_column(String(32), nullable=False)  # create|edit|tag_add|tag_del|attach_add|attach_del|delete
+    payload: Mapped[bytes] = mapped_column(EncryptedJSON, nullable=False)  # encrypted JSON payload
+    prev_hash: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)  # hex
+    this_hash: Mapped[str] = mapped_column(String(64), nullable=False)          # hex
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, nullable=False)
 
-class MediaAttachment(db.Model):
-    __tablename__ = "media_attachments"
-    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
-    entry_id: Mapped[int] = mapped_column(
-        ForeignKey("entries.id", ondelete="CASCADE"), nullable=False, index=True
-    )
-    url: Mapped[str] = mapped_column(db.String(2048), nullable=False)
-    kind: Mapped[Optional[str]] = mapped_column(db.String(32), nullable=True)
-    description: Mapped[Optional[str]] = mapped_column(db.String(255), nullable=True)
-    created_at: Mapped[datetime] = mapped_column(db.DateTime, default=datetime.utcnow, nullable=False)
-    entry: Mapped[Entry] = relationship("Entry", back_populates="attachments")
+class EntrySnapshot(db.Model):
+    __tablename__ = "entry_snapshots"
+    entry_id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    state: Mapped[bytes] = mapped_column(EncryptedJSON, nullable=False)  # encrypted JSON of materialized state
+    version_event_id: Mapped[int] = mapped_column(Integer, nullable=False)  # last applied event id
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, nullable=False)
 
-# -------------------------------------------------------------------
-# HELPERS
-# -------------------------------------------------------------------
+class EntryTagsIndex(db.Model):
+    """
+    Index of blinded tags for each entry. Only HMAC(blinded) values are stored.
+    """
+    __tablename__ = "entry_tags_index"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    entry_id: Mapped[int] = mapped_column(Integer, index=True, nullable=False)
+    blinded_tag: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    __table_args__ = (UniqueConstraint("entry_id", "blinded_tag", name="uq_entry_tag_blinded"),)
 
-def serialize_entry(e: Entry):
+# =========================
+# Event/snapshot logic
+# =========================
+
+def _initial_state() -> Dict[str, Any]:
     return {
-        "id": e.id,
-        "title": e.title,
-        "content": e.content,
-        "media_type": e.media_type,
-        "is_draft": e.is_draft,
-        "is_pinned": e.is_pinned,
-        "is_starred": e.is_starred,
-        "tags": [t.name for t in e.tags],
-        "attachments": [
-            {"id": a.id, "url": a.url, "kind": a.kind, "description": a.description,
-             "created_at": a.created_at.isoformat() + "Z"}
-            for a in e.attachments
-        ],
-        "created_at": e.created_at.isoformat() + "Z",
-        "updated_at": e.updated_at.isoformat() + "Z",
+        "title": "",
+        "content": "",
+        "media_type": "text",           # text|voice|annotated_link|image|video|other
+        "is_draft": False,
+        "is_pinned": False,
+        "is_starred": False,
+        "tags": [],                     # plaintext tags live ONLY in encrypted snapshot
+        "attachments": [],              # list[{id,url,kind,description}]
+        "deleted": False,
+        "updated_at": datetime.utcnow().isoformat() + "Z",
     }
 
-def get_or_create_tags(tag_names: List[str]) -> List[Tag]:
-    resolved = []
-    for name in sorted(set([t.strip() for t in tag_names if t and t.strip()])):
-        existing = Tag.query.filter_by(name=name).one_or_none()
-        if existing:
-            resolved.append(existing)
+def _apply_event(state: Dict[str, Any], kind: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+    s = dict(state)
+    now = datetime.utcnow().isoformat() + "Z"
+    if kind == "create":
+        s.update({
+            "title": payload.get("title", s["title"]),
+            "content": payload.get("content", s["content"]),
+            "media_type": payload.get("media_type", s["media_type"]),
+            "is_draft": bool(payload.get("is_draft", s["is_draft"])),
+            "is_pinned": bool(payload.get("is_pinned", s["is_pinned"])),
+            "is_starred": bool(payload.get("is_starred", s["is_starred"])),
+            "tags": list(payload.get("tags", s["tags"])),
+            "attachments": list(payload.get("attachments", s["attachments"])),
+            "deleted": False,
+        })
+    elif kind == "edit":
+        for k in ("title", "content", "media_type"):
+            if k in payload:
+                s[k] = payload[k]
+        for k in ("is_draft", "is_pinned", "is_starred"):
+            if k in payload:
+                s[k] = bool(payload[k])
+    elif kind == "tag_add":
+        name = (payload.get("tag") or "").strip()
+        if name and name not in s["tags"]:
+            s["tags"] = s["tags"] + [name]
+    elif kind == "tag_del":
+        name = (payload.get("tag") or "").strip()
+        if name:
+            s["tags"] = [t for t in s["tags"] if t != name]
+    elif kind == "attach_add":
+        att = payload.get("attachment")
+        if isinstance(att, dict) and att.get("id"):
+            others = [a for a in s["attachments"] if a.get("id") != att["id"]]
+            s["attachments"] = others + [att]
+    elif kind == "attach_del":
+        aid = payload.get("id")
+        if aid:
+            s["attachments"] = [a for a in s["attachments"] if a.get("id") != aid]
+    elif kind == "delete":
+        s["deleted"] = True
+    s["updated_at"] = now
+    return s
+
+def _last_event_hash_for_entry(entry_id: int) -> Optional[str]:
+    last = db.session.execute(
+        select(EntryEvent.this_hash).where(EntryEvent.entry_id == entry_id).order_by(EntryEvent.id.desc()).limit(1)
+    ).scalar_one_or_none()
+    return last
+
+def _compute_event_hash(prev_hex: Optional[str], entry_id: int, kind: str, payload_json: str, created_at: datetime) -> str:
+    prev = bytes.fromhex(prev_hex) if prev_hex else b""
+    msg = prev + f"{entry_id}|{kind}|{created_at.isoformat()}".encode("utf-8") + payload_json.encode("utf-8")
+    return sha256_hex(msg)
+
+def _update_tag_index(entry_id: int, tags: List[str]) -> None:
+    db.session.query(EntryTagsIndex).filter(EntryTagsIndex.entry_id == entry_id).delete()
+    bulk = [EntryTagsIndex(entry_id=entry_id, blinded_tag=blind_tag(t)) for t in set(t.strip() for t in tags if t.strip())]
+    if bulk:
+        db.session.add_all(bulk)
+
+def _materialize_entry(entry_id: int) -> Dict[str, Any]:
+    snap: EntrySnapshot | None = db.session.get(EntrySnapshot, entry_id)
+    if snap:
+        state = snap.state
+        from_id = snap.version_event_id + 1
+    else:
+        state = _initial_state()
+        from_id = 1
+
+    rows = db.session.execute(
+        select(EntryEvent).where(
+            EntryEvent.entry_id == entry_id,
+            EntryEvent.id >= from_id
+        ).order_by(EntryEvent.id.asc())
+    ).scalars().all()
+
+    last_event_id = (from_id - 1)
+    for ev in rows:
+        payload = ev.payload  # decrypted via EncryptedJSON
+        state = _apply_event(state, ev.kind, payload)
+        last_event_id = ev.id
+
+    if last_event_id >= from_id:
+        enc_state = state  # EncryptedJSON handles encryption on bind
+        if snap:
+            snap.state = enc_state
+            snap.version_event_id = last_event_id
+            snap.updated_at = datetime.utcnow()
         else:
-            new_t = Tag(name=name)
-            db.session.add(new_t)
-            resolved.append(new_t)
-    return resolved
+            db.session.add(EntrySnapshot(
+                entry_id=entry_id,
+                state=enc_state,
+                version_event_id=last_event_id,
+                updated_at=datetime.utcnow()
+            ))
+        _update_tag_index(entry_id, state.get("tags", []))
+    return state
 
-# -------------------------------------------------------------------
-# ROUTES
-# -------------------------------------------------------------------
+def _list_entries(tag: Optional[str] = None, include_deleted: bool = False) -> List[Tuple[int, Dict[str, Any]]]:
+    if tag:
+        blinded = blind_tag(tag)
+        entry_ids = [row[0] for row in db.session.execute(
+            select(EntryTagsIndex.entry_id).where(EntryTagsIndex.blinded_tag == blinded)
+        ).all()]
+        if not entry_ids:
+            return []
+    else:
+        entry_ids = [row[0] for row in db.session.execute(select(EntrySnapshot.entry_id)).all()]
 
-@app.route("/health")
+    out = []
+    for eid in entry_ids:
+        state = _materialize_entry(eid)
+        if not include_deleted and state.get("deleted"):
+            continue
+        out.append((eid, state))
+    out.sort(key=lambda t: t[1].get("updated_at", ""), reverse=True)
+    return out
+
+# =========================
+# REST API
+# =========================
+
+@app.get("/health")
 def health():
-    return {"ok": True}
+    return {"ok": True, "time": datetime.utcnow().isoformat() + "Z"}
 
-@app.route("/entries", methods=["GET"])
-def list_entries():
-    q = request.args.get("q", type=str)
-    tag_filter = request.args.get("tag", type=str)
-    query = Entry.query
+@app.post("/entries")
+def api_create_entry():
+    data = request.get_json(force=True) or {}
+    payload = {
+        "title": data.get("title", ""),
+        "content": data.get("content", ""),
+        "media_type": data.get("media_type", "text"),
+        "is_draft": bool(data.get("is_draft", False)),
+        "is_pinned": bool(data.get("is_pinned", False)),
+        "is_starred": bool(data.get("is_starred", False)),
+        "tags": data.get("tags", []) or [],
+        "attachments": []
+    }
 
-    if q:
-        like = f"%{q}%"
-        query = query.filter((Entry.title.ilike(like)) | (Entry.content.ilike(like)))
-    if tag_filter:
-        tags = [t.strip() for t in tag_filter.split(",") if t.strip()]
-        for t in tags:
-            query = query.filter(Entry.tags.any(Tag.name == t))
+    with db.session.begin():
+        last_id = db.session.execute(select(func.max(EntryEvent.entry_id))).scalar() or 0
+        entry_id = last_id + 1
 
-    entries = query.order_by(Entry.created_at.desc()).all()
-    return jsonify([serialize_entry(e) for e in entries])
+        prev_hex = _last_event_hash_for_entry(entry_id)
+        created_at = datetime.utcnow()
+        payload_json = json.dumps(payload, separators=(",", ":"))
+        this_hex = _compute_event_hash(prev_hex, entry_id, "create", payload_json, created_at)
+        db.session.add(EntryEvent(
+            entry_id=entry_id, kind="create", payload=payload,
+            prev_hash=prev_hex, this_hash=this_hex, created_at=created_at
+        ))
+        state = _materialize_entry(entry_id)
 
-@app.route("/entries/<int:entry_id>")
-def get_entry(entry_id):
-    e = Entry.query.get_or_404(entry_id)
-    return jsonify(serialize_entry(e))
+    return jsonify({"id": entry_id, **state}), 201
 
-@app.route("/entries", methods=["POST"])
-def create_entry():
-    data = request.get_json(force=True)
-    e = Entry(
-        title=data.get("title", "(untitled)"),
-        content=data.get("content", ""),
-        media_type=data.get("media_type", "text"),
-        is_draft=bool(data.get("is_draft", False)),
-        is_pinned=bool(data.get("is_pinned", False)),
-        is_starred=bool(data.get("is_starred", False)),
-    )
-    e.tags = get_or_create_tags(data.get("tags", []))
-    db.session.add(e)
-    db.session.commit()
-    return jsonify(serialize_entry(e)), 201
+@app.get("/entries")
+def api_list_entries():
+    tag = request.args.get("tag")
+    include_deleted = request.args.get("include_deleted", "false").lower() in {"1","true","yes","y"}
+    with db.session.begin():
+        items = _list_entries(tag=tag, include_deleted=include_deleted)
+    return jsonify([{"id": eid, **state} for eid, state in items])
 
-@app.route("/entries/<int:entry_id>", methods=["PATCH"])
-def update_entry(entry_id):
-    e = Entry.query.get_or_404(entry_id)
-    data = request.get_json(force=True)
-    for key in ("title", "content", "media_type"):
-        if key in data:
-            setattr(e, key, data[key])
-    for key in ("is_draft", "is_pinned", "is_starred"):
-        if key in data:
-            setattr(e, key, bool(data[key]))
-    if "tags" in data and isinstance(data["tags"], list):
-        e.tags = get_or_create_tags(data["tags"])
-    db.session.commit()
-    return jsonify(serialize_entry(e))
+@app.get("/entries/<int:entry_id>")
+def api_get_entry(entry_id: int):
+    with db.session.begin():
+        state = _materialize_entry(entry_id)
+    if state.get("deleted"):
+        return jsonify({"id": entry_id, **state}), 410
+    return jsonify({"id": entry_id, **state})
 
-@app.route("/entries/<int:entry_id>", methods=["DELETE"])
-def delete_entry(entry_id):
-    e = Entry.query.get_or_404(entry_id)
-    db.session.delete(e)
-    db.session.commit()
-    return "", 204
+@app.patch("/entries/<int:entry_id>")
+def api_edit_entry(entry_id: int):
+    data = request.get_json(force=True) or {}
+    allowed = {k: v for k, v in data.items() if k in {"title","content","media_type","is_draft","is_pinned","is_starred"}}
+    if not allowed:
+        abort(400, description="No editable fields provided.")
+    with db.session.begin():
+        prev_hex = _last_event_hash_for_entry(entry_id)
+        created_at = datetime.utcnow()
+        payload_json = json.dumps(allowed, separators=(",", ":"))
+        this_hex = _compute_event_hash(prev_hex, entry_id, "edit", payload_json, created_at)
+        db.session.add(EntryEvent(
+            entry_id=entry_id, kind="edit", payload=allowed,
+            prev_hash=prev_hex, this_hash=this_hex, created_at=created_at
+        ))
+        state = _materialize_entry(entry_id)
+    return jsonify({"id": entry_id, **state})
 
-# -------------------------------------------------------------------
-# CLI COMMANDS
-# -------------------------------------------------------------------
+@app.post("/entries/<int:entry_id>/tags")
+def api_tag_add(entry_id: int):
+    data = request.get_json(force=True) or {}
+    tag = (data.get("tag") or "").strip()
+    if not tag:
+        abort(400, description="tag required")
+    with db.session.begin():
+        prev_hex = _last_event_hash_for_entry(entry_id)
+        created_at = datetime.utcnow()
+        payload = {"tag": tag}
+        payload_json = json.dumps(payload, separators=(",", ":"))
+        this_hex = _compute_event_hash(prev_hex, entry_id, "tag_add", payload_json, created_at)
+        db.session.add(EntryEvent(
+            entry_id=entry_id, kind="tag_add", payload=payload,
+            prev_hash=prev_hex, this_hash=this_hex, created_at=created_at
+        ))
+        state = _materialize_entry(entry_id)
+    return jsonify({"id": entry_id, **state})
+
+@app.delete("/entries/<int:entry_id>/tags")
+def api_tag_del(entry_id: int):
+    data = request.get_json(force=True) or {}
+    tag = (data.get("tag") or "").strip()
+    if not tag:
+        abort(400, description="tag required")
+    with db.session.begin():
+        prev_hex = _last_event_hash_for_entry(entry_id)
+        created_at = datetime.utcnow()
+        payload = {"tag": tag}
+        payload_json = json.dumps(payload, separators=(",", ":"))
+        this_hex = _compute_event_hash(prev_hex, entry_id, "tag_del", payload_json, created_at)
+        db.session.add(EntryEvent(
+            entry_id=entry_id, kind="tag_del", payload=payload,
+            prev_hash=prev_hex, this_hash=this_hex, created_at=created_at
+        ))
+        state = _materialize_entry(entry_id)
+    return jsonify({"id": entry_id, **state})
+
+@app.delete("/entries/<int:entry_id>")
+def api_delete_entry(entry_id: int):
+    with db.session.begin():
+        prev_hex = _last_event_hash_for_entry(entry_id)
+        created_at = datetime.utcnow()
+        payload_json = "{}"
+        this_hex = _compute_event_hash(prev_hex, entry_id, "delete", payload_json, created_at)
+        db.session.add(EntryEvent(
+            entry_id=entry_id, kind="delete", payload={},
+            prev_hash=prev_hex, this_hash=this_hex, created_at=created_at
+        ))
+        state = _materialize_entry(entry_id)
+    return ("", 204) if state.get("deleted") else jsonify({"id": entry_id, **state})
+
+@app.get("/entries/<int:entry_id>/history")
+def api_history(entry_id: int):
+    rows = db.session.execute(
+        select(EntryEvent.id, EntryEvent.kind, EntryEvent.prev_hash, EntryEvent.this_hash, EntryEvent.created_at)
+        .where(EntryEvent.entry_id == entry_id)
+        .order_by(EntryEvent.id.asc())
+    ).all()
+    return jsonify([{
+        "event_id": r.id,
+        "kind": r.kind,
+        "prev_hash": r.prev_hash,
+        "this_hash": r.this_hash,
+        "created_at": r.created_at.isoformat() + "Z",
+    } for r in rows])
+
+# =========================
+# CLI
+# =========================
 
 @app.cli.command("init-db")
 def init_db():
-    """Create all tables."""
+    """Create tables."""
     db.create_all()
     click.echo(f"Initialized database at {DB_PATH}")
 
@@ -205,37 +451,65 @@ def drop_db():
     db.drop_all()
     click.echo("Dropped all tables.")
 
-@app.cli.command("add-entry")
+@app.cli.command("create-entry")
 @click.option("--title", prompt=True)
 @click.option("--content", prompt=True)
-@click.option("--media-type", default="text", show_default=True)
+@click.option("--media-type", default="text", show_default=True,
+              type=click.Choice(["text","voice","annotated_link","image","video","other"]))
 @click.option("--tag", "tags", multiple=True)
 @click.option("--draft/--no-draft", default=False)
 @click.option("--pinned/--no-pinned", default=False)
 @click.option("--starred/--no-starred", default=False)
-def cli_add_entry(title, content, media_type, tags, draft, pinned, starred):
-    e = Entry(
-        title=title,
-        content=content,
-        media_type=media_type,
-        is_draft=draft,
-        is_pinned=pinned,
-        is_starred=starred,
-    )
-    e.tags = get_or_create_tags(list(tags))
-    db.session.add(e)
-    db.session.commit()
-    click.echo(f"Created entry #{e.id}")
+def cli_create_entry(title, content, media_type, tags, draft, pinned, starred):
+    with db.session.begin():
+        last_id = db.session.execute(select(func.max(EntryEvent.entry_id))).scalar() or 0
+        entry_id = last_id + 1
+        payload = {
+            "title": title, "content": content, "media_type": media_type,
+            "is_draft": bool(draft), "is_pinned": bool(pinned), "is_starred": bool(starred),
+            "tags": list(tags), "attachments": []
+        }
+        prev_hex = _last_event_hash_for_entry(entry_id)
+        created_at = datetime.utcnow()
+        this_hex = _compute_event_hash(prev_hex, entry_id, "create", json.dumps(payload, separators=(",", ":")), created_at)
+        db.session.add(EntryEvent(
+            entry_id=entry_id, kind="create", payload=payload,
+            prev_hash=prev_hex, this_hash=this_hex, created_at=created_at
+        ))
+        state = _materialize_entry(entry_id)
+    click.echo(f"Created entry #{entry_id}: {state['title']}")
 
 @app.cli.command("list-entries")
-def cli_list_entries():
-    entries = Entry.query.order_by(Entry.created_at.desc()).all()
-    for e in entries:
-        click.echo(f"[#{e.id}] {e.title}  (pinned={e.is_pinned}, starred={e.is_starred})")
+@click.option("--tag", default=None, help="Filter by plaintext tag (blinded in DB).")
+@click.option("--include-deleted", is_flag=True, default=False)
+def cli_list_entries(tag, include_deleted):
+    with db.session.begin():
+        items = _list_entries(tag=tag, include_deleted=include_deleted)
+    for eid, s in items:
+        click.echo(f"[#{eid}] {s['title']}  pinned={s['is_pinned']} starred={s['is_starred']} draft={s['is_draft']} tags={','.join(s['tags'])}")
 
-# -------------------------------------------------------------------
-# MAIN
-# -------------------------------------------------------------------
+@app.cli.command("show")
+@click.argument("entry_id", type=int)
+def cli_show(entry_id):
+    with db.session.begin():
+        s = _materialize_entry(entry_id)
+    click.echo(json.dumps({"id": entry_id, **s}, indent=2))
+
+@app.cli.command("history")
+@click.argument("entry_id", type=int)
+def cli_history(entry_id):
+    rows = db.session.execute(
+        select(EntryEvent.id, EntryEvent.kind, EntryEvent.prev_hash, EntryEvent.this_hash, EntryEvent.created_at)
+        .where(EntryEvent.entry_id == entry_id)
+        .order_by(EntryEvent.id.asc())
+    ).all()
+    for r in rows:
+        click.echo(f"{r.id}: {r.kind}  {r.created_at.isoformat()}Z  prev={r.prev_hash or '-'}  this={r.this_hash}")
+
+# =========================
+# Main
+# =========================
+
 if __name__ == "__main__":
     with app.app_context():
         db.create_all()
